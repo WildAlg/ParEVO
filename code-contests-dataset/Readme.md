@@ -1,4 +1,4 @@
-**Note: most of the functionalities requires problem testcases (available upon request).**
+**Note: most of the functionalities require the DMOJ problem test cases. See [TEST_DATA.md](TEST_DATA.md) for where to download them and how to set them up.**
 
 ## Prerequisite
 
@@ -11,7 +11,7 @@ cd judge-server
 pip install -e .
 ```
 
-Get the dmoj problem testcases zip (available upon request) and unzip it under [./dmoj_problems](./dmoj_problems). Run `python prepare.py` to unzip the test cases in the [./dmoj_problems](./dmoj_problems).
+Set up the test cases under [./dmoj_problems](./dmoj_problems) as described in [TEST_DATA.md](TEST_DATA.md).
 
 
 ## Main Files
