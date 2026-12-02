@@ -13,6 +13,7 @@ import sys
 import csv
 import argparse
 from pathlib import Path
+import traceback
 
 # Import config to get the current LANGUAGE setting
 from config import LANGUAGE
@@ -91,7 +92,7 @@ def save_csv(csv_path: Path, results: dict, setups: list, problem_ids: list):
             writer.writerow(row)
 
 
-def evaluate_solution(problem_id: str, solution_path: Path, language: str, repeat: int) -> float:
+def evaluate_solution(problem_id: str, solution_path: Path, language: str, repeat: int, use_tsan: bool) -> float:
     """
     Evaluate a solution and return avg_time.
     Returns -1 if error or wrong answer.
@@ -104,7 +105,7 @@ def evaluate_solution(problem_id: str, solution_path: Path, language: str, repea
         source_code = f.read()
     
     judge = Judge(problem_id, time_limit=2, memory_limit=262144, language=language)
-    results = judge.evaluate(source_code, repeat=repeat, display_result=False)
+    results = judge.evaluate(source_code, repeat=repeat, display_result=True, detect_race_condition=use_tsan)
     
     if results.get('compile_error'):
         print(f"  ERROR: Compilation failed: {results['compile_error'][:200]}")
@@ -123,6 +124,7 @@ def main():
     parser = argparse.ArgumentParser(description='Batch evaluate solutions and maintain CSV results.')
     parser.add_argument('root_folder', type=str, help='Root folder containing setup subfolders')
     parser.add_argument('--csv', type=str, default='batch_results.csv', help='Path to CSV file (default: batch_results.csv)')
+    parser.add_argument('--tsan', action='store_true', help='Use Thread Sanitizer to detect race conditions')
     parser.add_argument('--repeat', type=int, default=5, help='Number of repeat runs for timing (default: 5)')
     parser.add_argument('--rerun', action='store_true', help='Re-run all evaluations, ignoring existing results')
     
@@ -131,6 +133,7 @@ def main():
     root_folder = Path(args.root_folder)
     csv_path = Path(args.csv)
     repeat = args.repeat
+    use_tsan = args.tsan
     rerun = args.rerun
     
     if not root_folder.exists():
@@ -182,7 +185,7 @@ def main():
             print(f"  Evaluating {problem_id}...", end=' ', flush=True)
             
             try:
-                avg_time = evaluate_solution(problem_id, solution_path, LANGUAGE, repeat)
+                avg_time = evaluate_solution(problem_id, solution_path, LANGUAGE, repeat, use_tsan)
                 results[key] = avg_time
                 
                 if avg_time >= 0:
@@ -190,7 +193,7 @@ def main():
                 # Error message already printed by evaluate_solution if -1
                 
             except Exception as e:
-                print(f"  ERROR: {e.with_traceback()}")
+                print(f"  ERROR: {traceback.format_exc()}")
                 results[key] = -1
             
             # Save after each evaluation for incremental progress

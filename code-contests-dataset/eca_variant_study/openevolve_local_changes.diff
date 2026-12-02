@@ -1,0 +1,241 @@
+diff --git a/openevolve/iteration.py b/openevolve/iteration.py
+index ce854c9..8d2058a 100644
+--- a/openevolve/iteration.py
++++ b/openevolve/iteration.py
+@@ -58,13 +58,24 @@ async def run_iteration_with_shared_db(
+         island_top_programs = database.get_top_programs(5, island_idx=parent_island)
+         island_previous_programs = database.get_top_programs(3, island_idx=parent_island)
+ 
++        # Attach per-program artifacts so the prompt shows WHY each program scored
++        def _with_artifacts(prog_list):
++            result = []
++            for p in prog_list:
++                d = p.to_dict()
++                art = database.get_artifacts(p.id)
++                if art:
++                    d["_artifacts"] = art
++                result.append(d)
++            return result
++
+         # Build prompt
+         prompt = prompt_sampler.build_prompt(
+             current_program=parent.code,
+             parent_program=parent.code,
+             program_metrics=parent.metrics,
+-            previous_programs=[p.to_dict() for p in island_previous_programs],
+-            top_programs=[p.to_dict() for p in island_top_programs],
++            previous_programs=_with_artifacts(island_previous_programs),
++            top_programs=_with_artifacts(island_top_programs),
+             inspirations=[p.to_dict() for p in inspirations],
+             language=config.language,
+             evolution_round=iteration,
+diff --git a/openevolve/llm/openai.py b/openevolve/llm/openai.py
+index e38bc2f..d3289da 100644
+--- a/openevolve/llm/openai.py
++++ b/openevolve/llm/openai.py
+@@ -145,28 +145,43 @@ class OpenAILLM(LLMInterface):
+             else:
+                 params["seed"] = seed
+ 
+-        # Attempt the API call with retries
++        # Attempt the API call with retries and exponential backoff for rate limits
+         retries = kwargs.get("retries", self.retries)
+         retry_delay = kwargs.get("retry_delay", self.retry_delay)
+         timeout = kwargs.get("timeout", self.timeout)
++        max_backoff = 120.0
+ 
++        current_delay = float(retry_delay)
+         for attempt in range(retries + 1):
+             try:
+                 response = await asyncio.wait_for(self._call_api(params), timeout=timeout)
+                 return response
+             except asyncio.TimeoutError:
+                 if attempt < retries:
+-                    logger.warning(f"Timeout on attempt {attempt + 1}/{retries + 1}. Retrying...")
+-                    await asyncio.sleep(retry_delay)
++                    logger.warning(f"Timeout on attempt {attempt + 1}/{retries + 1}. "
++                                   f"Retrying in {current_delay:.0f}s ...")
++                    await asyncio.sleep(current_delay)
++                    current_delay = min(current_delay * 2, max_backoff)
+                 else:
+                     logger.error(f"All {retries + 1} attempts failed with timeout")
+                     raise
+             except Exception as e:
++                is_rate_limit = (
++                    isinstance(e, openai.RateLimitError)
++                    or (isinstance(e, openai.APIStatusError)
++                        and getattr(e, "status_code", 0) in (429, 529))
++                )
+                 if attempt < retries:
++                    wait = current_delay
++                    if is_rate_limit:
++                        # Use longer backoff for rate limits
++                        wait = max(current_delay, 10.0)
+                     logger.warning(
+-                        f"Error on attempt {attempt + 1}/{retries + 1}: {str(e)}. Retrying..."
++                        f"{'Rate limited' if is_rate_limit else 'Error'} on attempt "
++                        f"{attempt + 1}/{retries + 1}: {str(e)}. Retrying in {wait:.0f}s ..."
+                     )
+-                    await asyncio.sleep(retry_delay)
++                    await asyncio.sleep(wait)
++                    current_delay = min(current_delay * 2, max_backoff)
+                 else:
+                     logger.error(f"All {retries + 1} attempts failed with error: {str(e)}")
+                     raise
+diff --git a/openevolve/process_parallel.py b/openevolve/process_parallel.py
+index 144449d..d9697fd 100644
+--- a/openevolve/process_parallel.py
++++ b/openevolve/process_parallel.py
+@@ -166,13 +166,27 @@ def _run_iteration_worker(
+         # Best programs only (for previous attempts section, focused on top performers)
+         best_programs_only = island_programs[: _worker_config.prompt.num_top_programs]
+ 
++        # Attach per-program artifacts (eval feedback) to each program dict so
++        # the prompt builder can show WHY each program scored the way it did.
++        all_artifacts = db_snapshot.get("artifacts", {})
++
++        def _program_dicts_with_artifacts(prog_list):
++            result = []
++            for p in prog_list:
++                d = p.to_dict()
++                art = all_artifacts.get(p.id)
++                if art:
++                    d["_artifacts"] = art
++                result.append(d)
++            return result
++
+         # Build prompt
+         prompt = _worker_prompt_sampler.build_prompt(
+             current_program=parent.code,
+             parent_program=parent.code,
+             program_metrics=parent.metrics,
+-            previous_programs=[p.to_dict() for p in best_programs_only],
+-            top_programs=[p.to_dict() for p in programs_for_prompt],
++            previous_programs=_program_dicts_with_artifacts(best_programs_only),
++            top_programs=_program_dicts_with_artifacts(programs_for_prompt),
+             inspirations=[p.to_dict() for p in inspirations],
+             language=_worker_config.language,
+             evolution_round=iteration,
+diff --git a/openevolve/prompt/sampler.py b/openevolve/prompt/sampler.py
+index f0c05cd..3273917 100644
+--- a/openevolve/prompt/sampler.py
++++ b/openevolve/prompt/sampler.py
+@@ -327,6 +327,7 @@ class PromptSampler:
+                         key_features.append(f"Performs well on {name} ({value})")
+ 
+             key_features_str = ", ".join(key_features)
++            eval_feedback_str = self._format_program_eval_feedback(program)
+ 
+             top_programs_str += (
+                 top_program_template.format(
+@@ -335,6 +336,7 @@ class PromptSampler:
+                     language=language,
+                     program_snippet=program_code,
+                     key_features=key_features_str,
++                    eval_feedback=eval_feedback_str,
+                 )
+                 + "\n\n"
+             )
+@@ -375,6 +377,8 @@ class PromptSampler:
+ 
+                     key_features_str = ", ".join(key_features)
+ 
++                    eval_feedback_str = self._format_program_eval_feedback(program)
++
+                     diverse_programs_str += (
+                         top_program_template.format(
+                             program_number=f"D{i + 1}",
+@@ -382,6 +386,7 @@ class PromptSampler:
+                             language=language,
+                             program_snippet=program_code,
+                             key_features=key_features_str,
++                            eval_feedback=eval_feedback_str,
+                         )
+                         + "\n\n"
+                     )
+@@ -562,6 +567,31 @@ class PromptSampler:
+ 
+         return result
+ 
++    def _format_program_eval_feedback(self, program: Dict[str, Any]) -> str:
++        """Format per-program evaluation feedback from artifacts.
++
++        Extracts error/feedback info stored in the program's ``_artifacts``
++        dict (injected by the worker) and returns a short human-readable
++        summary so the LLM can see *why* a program scored the way it did.
++        """
++        arts = program.get("_artifacts")
++        if not arts:
++            return ""
++
++        parts: list[str] = []
++        for key in ("feedback", "error", "stage1_error", "stage2_error"):
++            val = arts.get(key)
++            if val:
++                text = self._safe_decode_artifact(val).strip()
++                if text:
++                    # Truncate long errors to keep the prompt manageable
++                    if len(text) > 500:
++                        text = text[:500] + " ... (truncated)"
++                    parts.append(text)
++        if not parts:
++            return ""
++        return "Evaluation feedback: " + " | ".join(parts)
++
+     def _render_artifacts(self, artifacts: Dict[str, Union[str, bytes]]) -> str:
+         """
+         Render artifacts for prompt inclusion
+diff --git a/openevolve/prompt/templates.py b/openevolve/prompt/templates.py
+index 465f92d..79a30e1 100644
+--- a/openevolve/prompt/templates.py
++++ b/openevolve/prompt/templates.py
+@@ -114,7 +114,7 @@ TOP_PROGRAM_TEMPLATE = """### Program {program_number} (Score: {score})
+ {program_snippet}
+ ```
+ Key features: {key_features}
+-"""
++{eval_feedback}"""
+ 
+ # Template for formatting inspirations section
+ INSPIRATIONS_SECTION_TEMPLATE = """## Inspiration Programs
+diff --git a/openevolve/utils/code_utils.py b/openevolve/utils/code_utils.py
+index 60fb630..b4de0f9 100644
+--- a/openevolve/utils/code_utils.py
++++ b/openevolve/utils/code_utils.py
+@@ -96,21 +96,30 @@ def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[
+     Returns:
+         Extracted code or None if not found
+     """
++    # Strip <think>...</think> blocks (Qwen3 and similar reasoning models).
++    # These must be removed before code extraction because:
++    #  1. Think blocks bloat stored code, which re-enters the prompt on later iterations.
++    #  2. Without fences the fallback returns the raw think text as "code".
++    cleaned = re.sub(r"<think>.*?</think>", "", llm_response, flags=re.DOTALL).strip()
++    # If only an unclosed <think> tag remains (output truncated mid-thinking), discard
++    if not cleaned or cleaned == "<think>":
++        return None
++
+     code_block_pattern = r"```" + language + r"\n(.*?)```"
+-    matches = re.findall(code_block_pattern, llm_response, re.DOTALL)
++    matches = re.findall(code_block_pattern, cleaned, re.DOTALL)
+ 
+     if matches:
+-        return matches[0].strip()
++        return matches[0].strip().replace("`", "")
+ 
+     # Fallback to any code block
+     code_block_pattern = r"```(.*?)```"
+-    matches = re.findall(code_block_pattern, llm_response, re.DOTALL)
++    matches = re.findall(code_block_pattern, cleaned, re.DOTALL)
+ 
+     if matches:
+-        return matches[0].strip()
++        return matches[0].strip().replace("`", "")
+ 
+-    # Fallback to plain text
+-    return llm_response
++    # Fallback to plain text (think blocks already stripped)
++    return cleaned.replace("`", "")
+ 
+ 
+ def format_diff_summary(diff_blocks: List[Tuple[str, str]]) -> str:

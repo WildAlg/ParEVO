@@ -15,6 +15,43 @@ from config import *
 logging.getLogger('openevolve').setLevel(logging.DEBUG)
 logging.getLogger('httpx').setLevel(logging.INFO)
 
+# 1. Define your custom, aggressive template.
+# IMPORTANT: We must include all the {placeholders} that sampler.py expects 
+# (lines 116-125 of the file you shared), otherwise the code will crash.
+
+AGGRESSIVE_TEMPLATE = """# CRITICAL TASK: ALGORITHM OPTIMIZATION
+You are an expert competitive programmer. The current solution is functional but FAILS due to PERFORMANCE.
+
+## DIAGNOSTICS
+Fitness Score: {fitness_score}
+Metrics:
+{metrics}
+
+## !!! CRITICAL FEEDBACK !!!
+{artifacts}
+
+## TASK
+1. IGNORE simple refactoring.
+2. If the feedback mentions "Time Limit Exceeded" (TLE), you MUST reduce time complexity.
+   - O(N^2) -> O(N log N) or O(N)
+   - Replace Lists with Sets/HashMaps where comparisons happen.
+   - Remove nested loops.
+3. Maintain exact input/output format.
+
+## Code History & Context
+{evolution_history}
+
+## Improvement Areas
+{improvement_areas}
+
+## Current Code
+```{language}
+{current_program}
+```
+Rewrite the program now. Focus purely on EFFICIENCY.
+# Your optimized program here
+```"""
+
 def find_latest_checkpoint(problem_result_dir):
     """Find the latest checkpoint in the problem directory"""
     checkpoint_base = problem_result_dir / "openevolve_output" / "checkpoints"
@@ -159,34 +196,6 @@ def evaluate(program_path):
             combined_score = 1000.0
     else:
         combined_score = 0.0
-
-    # # --- CHANGED: Gradient Scoring Logic ---
-    # combined_score = 0.0
-    
-    # # 1. Compilation Reward (Base Step)
-    # # If there is no compile error, give a small foothold score
-    # if not judge_result.get('compile_error'):
-    #     combined_score += 1.0
-        
-    # # 2. Partial Test Credit (The Ladder)
-    # # Award points proportional to tests passed (e.g., max 10 points for all tests)
-    # total = judge_result.get('total_tests', 1)
-    # passed = judge_result.get('passed_tests', 0)
-    # if total > 0:
-    #     pass_rate = passed / total
-    #     combined_score += (pass_rate * 10.0)
-
-    # # 3. Success Multiplier (The "Winner" Bonus)
-    # # If it actually passes everything, boost the score significantly 
-    # # and then add the efficiency metric.
-    # if judge_result['passed']:
-    #     combined_score += 100.0 # Big jump to separate valid solutions from partials
-        
-    #     # Add performance metric
-    #     if judge_result.get('avg_time', 0) > 0:
-    #         combined_score += (1.0 / judge_result['avg_time'])
-    #     else:
-    #         combined_score += 50.0 # fallback bonus
     
     # Increment iteration counter
     ITERATION_COUNTER[0] += 1
@@ -220,13 +229,13 @@ def evaluate(program_path):
     passed = judge_result['passed_tests']
     total = judge_result['total_tests']
     
-    if not judge_result['passed'] and total > 0 and (passed / total) > 0.8:
-        # Check max time to confirm TLE (assuming 2.0s is limit)
-        if "Time Limit Exceeded." in feedback_msg:
-            feedback_msg += "[SYSTEM WARNING]: CRITICAL FAILURE: TIME LIMIT EXCEEDED."
-            feedback_msg += f"You passed {{passed}}/{{total}} tests, but the final tests timed out."
-            feedback_msg += "Your complexity is likely O(N^2). You MUST rewrite the algorithm to be O(N log N) or O(N)."
-            feedback_msg += "Do NOT check for edge cases. OPTIMIZE THE LOOPS."
+    # if not judge_result['passed'] and total > 0 and (passed / total) > 0.8:
+    #     # Check max time to confirm TLE (assuming 2.0s is limit)
+    #     if "Time Limit Exceeded." in feedback_msg:
+    #         feedback_msg += "[SYSTEM WARNING]: CRITICAL FAILURE: TIME LIMIT EXCEEDED."
+    #         feedback_msg += f"You passed {{passed}}/{{total}} tests, but the final tests timed out."
+    #         feedback_msg += "Your complexity is likely O(N^2). You MUST rewrite the algorithm to be O(N log N) or O(N)."
+    #         feedback_msg += "Do NOT check for edge cases. OPTIMIZE THE LOOPS."
 
     return EvaluationResult(
         metrics={{
@@ -402,19 +411,33 @@ CODE STYLE:
         # If Qwen is hosted on vLLM/Ollama, it is OpenAI-compatible.
         config.llm.models = [
             LLMModelConfig(
-                name=f"{MODEL_NAME}", 
+                name=f"{MODEL_NAME}", # Prefix 'openai/' ensures litellm treats it as OpenAI-compatible
                 api_key=API_KEY,
                 api_base=API_BASE,
-                weight=0.1,
-                temperature=1,
+                weight=1,
+                temperature=0.7,
                 top_p=0.9,
                 max_tokens=os.getenv("CCD_LLM_MAX_TOKEN", 65536), # Adjusted for typical 30B model context limits
                 timeout=600
             ),
+            # LLMModelConfig(
+            #     name="gemini-2.5-flash", 
+            #     api_key=GEMINI_API_KEY,
+            #     api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
+            #     weight=0.9,
+            #     temperature=1.0, # Higher temp for Flash helps it break out of repetitive loops
+                
+            #     # CRITICAL: Flash models have strict safety filters by default.
+            #     # You often need to disable them for competitive programming 
+            #     # (which can look like "hacking" or "attacks" to the safety filter).
+                
+            # )
         ]
+        # config.llm.api_base = API_BASE
+        # config.llm.api_key = API_KEY
         
         # Configure database
-        config.database.population_size = 25
+        config.database.population_size = 30
         config.database.num_islands = 1
         
         # Configure evaluator
@@ -426,7 +449,7 @@ CODE STYLE:
         # Configure prompt
         config.prompt.system_message = system_prompt
         config.prompt.num_top_programs = 3
-        config.prompt.num_diverse_programs = 10
+        config.prompt.num_diverse_programs = 5
         
         config.evaluator.enable_artifacts = True
         config.prompt.include_artifacts = True
@@ -441,6 +464,14 @@ CODE STYLE:
             output_dir=str(problem_dir / "openevolve_output")
         )
 
+        # try:
+        #     # Most likely location based on standard OpenEvolve structure
+        #     controller.prompt_sampler.template_manager.add_template("AGGRESSIVE_TEMPLATE", AGGRESSIVE_TEMPLATE)
+        #     controller.prompt_sampler.set_templates(user_template="AGGRESSIVE_TEMPLATE")
+        #     print("✅ SUCCESS: Injected custom aggressive prompt template.")
+            
+        # except AttributeError:
+        #     print("⚠️ WARNING: Could not find 'prompt_sampler'. Please check controller attributes.")
         
         # Run evolution with checkpoint support
         print(f"Starting evolution for problem: {problem_id}")
@@ -490,6 +521,10 @@ CODE STYLE:
 
 def main():
     problems_csv = load_problems_csv()
+    # problem_id = "coci14c2p5"
+    # problem_id = "ccc24s4"
+    # problem_id = "joi14op3"
+    # problem_id = "cco16p1"
     if len(sys.argv) < 2:
         print("Usage: python run_openevolve.py <problem_id>")
         sys.exit(1)

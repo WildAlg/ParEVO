@@ -13,6 +13,9 @@ from dmoj.result import CheckerResult
 import glob
 from config import *
 import os
+import resource
+
+resource.setrlimit(resource.RLIMIT_STACK, (32768 * 1024, 32768 * 1024))
 
 os.environ["RAYON_NUM_THREADS"] = "64"
 # print("RUN_JUDGE_PATH:", __file__)
@@ -26,21 +29,33 @@ else:
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 parlaylib_include_path = os.path.join(ROOT_DIR, "parlaylib", "include")
 
-OPENSSL_LIB_PATH = "/apps/software/2024a/software/OpenSSL/3/lib64"
-OPENSSL_INCLUDE_PATH = "/apps/software/2024a/software/OpenSSL/3/include"
-RUST_LIB_PATH    = "/apps/software/2024a/software/Rust/1.83.0-GCCcore-13.3.0/lib"
-GCC_ROOT_PATH     = "/apps/software/2024a/software/GCCcore/13.3.0"
+# Toolchain locations. Set these environment variables to match your machine;
+# the defaults are derived from the tools found on PATH.
+# We used GCC 13.3.0, Rust 1.83.0 and OpenSSL 3.
+def _prefix_of(tool, fallback):
+    found = shutil.which(tool)
+    return os.path.dirname(os.path.dirname(found)) if found else fallback
+
+GCC_ROOT_PATH     = os.environ.get("CCD_GCC_ROOT", _prefix_of("g++", "/usr"))
+OPENSSL_ROOT      = os.environ.get("CCD_OPENSSL_ROOT", "/usr")
+OPENSSL_LIB_PATH  = os.path.join(OPENSSL_ROOT, "lib64")
+OPENSSL_INCLUDE_PATH = os.path.join(OPENSSL_ROOT, "include")
+RUST_LIB_PATH     = os.environ.get("CCD_RUST_LIB", os.path.join(_prefix_of("rustc", "/usr"), "lib"))
 GCC_BIN_DIR      = os.path.join(GCC_ROOT_PATH, "bin")
 GCC_BIN  = os.path.join(GCC_ROOT_PATH, "bin", "g++")
 GCC_C_BIN        = os.path.join(GCC_BIN_DIR, "gcc")
-ALL_SOFTWARE_PATH = "/apps/software/2024a/software"
+# Directory tree the DMOJ sandbox may read (compiler, libraries); defaults to the GCC prefix.
+ALL_SOFTWARE_PATH = os.environ.get("CCD_SOFTWARE_ROOT", GCC_ROOT_PATH)
+BINUTILS_BIN_DIR = os.environ.get("CCD_BINUTILS_BIN", os.path.dirname(shutil.which("ld") or "/usr/bin/ld"))
 
 # --- FIX: Force System PATH to prioritize GCC 13 ---
 # This ensures that any subprocess calling 'g++' finds the new one,
 # even if DMOJ bypasses our python patches.
 os.environ["PATH"] = f"{GCC_BIN_DIR}:{os.environ['PATH']}"
+os.environ["PATH"] = f"{BINUTILS_BIN_DIR}:{GCC_BIN_DIR}:{os.environ['PATH']}"
 os.environ["CC"] = GCC_C_BIN
 os.environ["CXX"] = GCC_BIN
+os.environ["GCC_EXEC_PREFIX"] = f"{GCC_ROOT_PATH}/lib/gcc/"
 
 current_ld = os.environ.get('LD_LIBRARY_PATH', '')
 # Prepend OpenSSL path
@@ -183,10 +198,16 @@ class ParlayLibCPPExecutor(CPP17Executor):
     name = 'CPP_PARLAY'
     fs = CPP17Executor.fs + [RecursiveDir(parlaylib_include_path), RecursiveDir(ALL_SOFTWARE_PATH)]
     nproc = -1 # unlimited processes to allow creating threads correctly
+
+    def __init__(self, *args, use_tsan=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.use_tsan = use_tsan
     
     def get_compile_args(self):
         parent_args = super().get_compile_args()
         custom_flags = [f"-I{parlaylib_include_path}", "-pthread", "-fno-diagnostics-color"]
+        if self.use_tsan:
+            custom_flags += ["-fsanitize=thread", "-Wno-unused-but-set-variable", f"-L{GCC_ROOT_PATH}/lib64", '-w']
         return parent_args[:-3] + custom_flags + parent_args[-3:]
 
 
@@ -264,7 +285,7 @@ class Judge:
                 # It's a regular TestCase
                 yield item
         
-    def evaluate(self, source_code: str, repeat: int = 1, display_result: bool = False) -> Dict[str, Any]:
+    def evaluate(self, source_code: str, repeat: int = 1, display_result: bool = False, detect_race_condition: bool = False) -> Dict[str, Any]:
         """
         Evaluate a C++ solution and return results.
         """
@@ -300,93 +321,187 @@ class Judge:
         # First run to check if all tests pass
         total_time = 0.0
         max_time = 0.0
+        variance_time = 0.0
         passed_count = 0
         passed = True
         total_tests = 0
         feedback = ''
         
         cases = list(self.get_all_test_cases())
-        for i, case in enumerate(cases, 1):
-            total_tests += 1
-            result = self._run_test_case(binary_path, case, i)
-            # print("result: ", result)
-            if display_result:
-                status = "✓" if result['passed'] else "✗"
-                print(f"Test {result['test_num']}: {status} ({result['time']:.4f}s)")
-                if not result['passed']:
-                    print(f"  Expected length: {len(result['expected'])}")
-                    print(f"  Got length:      {len(result['actual'])}")
-                    print(f"  Expected: {result['expected'][:100]}")
-                    print(f"  Got:      {result['actual'][:100]}")
-                    print(f"  Feedback: {result['feedback']}")
+        if repeat > 0:
+            for i, case in enumerate(cases, 1):
+                total_tests += 1
+                result = self._run_test_case(binary_path, case, i)
+                # print("result: ", result)
+                if display_result:
+                    status = "✓" if result['passed'] else "✗"
+                    print(f"Test {result['test_num']}: {status} ({result['time']:.4f}s)")
+                    if not result['passed']:
+                        print(f"  Expected length: {len(result['expected'])}")
+                        print(f"  Got length:      {len(result['actual'])}")
+                        print(f"  Expected: {result['expected'][:100]}")
+                        print(f"  Got:      {result['actual'][:100]}")
+                        print(f"  Feedback: {result['feedback']}")
 
-            # if not result['passed']:
-            #     # add to failed test info
-            #     failed_test_info = f"Test {result['test_num']}: Expected length: {len(result['expected'])}\t"
-            #     failed_test_info += f"Got length:      {len(result['actual'])}\t"
-            #     failed_test_info += f"Expected: {result['expected'][:100]}\t"   
-            #     failed_test_info += f"Got:      {result['actual'][:100]}"                        
-                                                                
-                                                                
-                # failed_tests_info.append(failed_test_info)
+                # if not result['passed']:
+                #     # add to failed test info
+                #     failed_test_info = f"Test {result['test_num']}: Expected length: {len(result['expected'])}\t"
+                #     failed_test_info += f"Got length:      {len(result['actual'])}\t"
+                #     failed_test_info += f"Expected: {result['expected'][:100]}\t"   
+                #     failed_test_info += f"Got:      {result['actual'][:100]}"                        
+                                                                    
+                                                                    
+                    # failed_tests_info.append(failed_test_info)
+                        
+                
+                if result['passed']:
+                    passed_count += 1
+                else:
+                    feedback = result['feedback']
+                    passed = False
+                    break
+                
+                total_time += result['time']
+                max_time = max(max_time, result['time'])
+            
+            # If all tests passed and repeat > 1, run additional times
+            all_run_times = [total_time]
+            
+            if passed and repeat > 1:
+                if display_result:
+                    print(f"\nAll tests passed! Running {repeat - 1} more time(s) for accurate timing...")
+                
+                for run_num in range(2, repeat + 1):
+                    run_total_time = 0.0
+                    run_max_time = 0.0
                     
-            
-            if result['passed']:
-                passed_count += 1
-            else:
-                feedback = result['feedback']
-                passed = False
-                break
-            
-            total_time += result['time']
-            max_time = max(max_time, result['time'])
-        
-        # If all tests passed and repeat > 1, run additional times
-        all_run_times = [total_time]
-        
-        if passed and repeat > 1:
-            if display_result:
-                print(f"\nAll tests passed! Running {repeat - 1} more time(s) for accurate timing...")
-            
-            for run_num in range(2, repeat + 1):
-                run_total_time = 0.0
-                run_max_time = 0.0
+                    for i, case in enumerate(cases, 1):
+                        result = self._run_test_case(binary_path, case, i)
+                        run_total_time += result['time']
+                        run_max_time = max(run_max_time, result['time'])
+                    
+                    all_run_times.append(run_total_time)
+                    max_time = max(max_time, run_max_time)
+                    
+                    if display_result:
+                        print(f"Run {run_num}/{repeat}: {run_total_time:.4f}s total")
                 
-                for i, case in enumerate(self.get_all_test_cases(), 1):
-                    result = self._run_test_case(binary_path, case, i)
-                    run_total_time += result['time']
-                    run_max_time = max(run_max_time, result['time'])
-                
-                all_run_times.append(run_total_time)
-                max_time = max(max_time, run_max_time)
+                total_time = sum(all_run_times)
+                avg_total_time = total_time / repeat
+                variance_time = sum((t - avg_total_time) ** 2 for t in all_run_times) / repeat
                 
                 if display_result:
-                    print(f"Run {run_num}/{repeat}: {run_total_time:.4f}s total")
-            
-            total_time = sum(all_run_times)
-            avg_total_time = total_time / repeat
-            variance_time = sum((t - avg_total_time) ** 2 for t in all_run_times) / repeat
-            
-            if display_result:
-                print(f"\nTiming statistics over {repeat} runs:")
-                print(f"  Average: {avg_total_time:.4f}s")
-                print(f"  Std Dev: {variance_time ** 0.5:.4f}s")
-                print(f"  Min: {min(all_run_times):.4f}s")
-                print(f"  Max: {max(all_run_times):.4f}s")
-        else:
-            variance_time = 0.0
+                    print(f"\nTiming statistics over {repeat} runs:")
+                    print(f"  Average: {avg_total_time:.4f}s")
+                    print(f"  Std Dev: {variance_time ** 0.5:.4f}s")
+                    print(f"  Min: {min(all_run_times):.4f}s")
+                    print(f"  Max: {max(all_run_times):.4f}s")
+            else:
+                variance_time = 0.0
         
+        if passed and detect_race_condition:
+            try:
+                if self.language == "cpp":
+                    executor = ParlayLibCPPExecutor(self.problem_id, source_code.encode('utf-8'), use_tsan=True)
+                    race_detector_binary_path = executor._file(executor.problem)
+                else:
+                    raise ValueError("Unsupported language")
+            except Exception as e:
+                if display_result:
+                    print(e)
+                return {
+                    'passed': False,
+                    'compile_error': str(e),
+                    'total_tests': 0,
+                    'passed_tests': 0,
+                    'results': [],
+                    'avg_time': 0.0,
+                    'max_time': 0.0,
+                    'total_time': 0.0,
+                    'variance_time': 0.0,
+                    'feedback': "Race condition detector compilation error."
+                }
+            if display_result:
+                print("Start running race detectors.")
+            for i, case in enumerate(cases, 1):
+                if display_result:
+                    print(f"Running race detector for Test {i}")
+                if self._run_race_detector(race_detector_binary_path, case, i, display_result):
+                    return {
+                        'passed': False,
+                        'total_tests': 0,
+                        'passed_tests': 0,
+                        'results': [],
+                        'avg_time': 0.0,
+                        'max_time': 0.0,
+                        'total_time': 0.0,
+                        'variance_time': 0.0,
+                        'feedback': "Race condition detected."
+                    }
+            if display_result:
+                print("No race condition detected.")
+
         return {
             'passed': passed,
             'passed_tests': passed_count,
             'total_tests': total_tests,
-            'avg_time': (total_time / repeat) / total_tests if total_tests > 0 else 0.0,
+            'avg_time': (total_time / repeat) / total_tests if total_tests > 0 and repeat > 0 else 0.0,
             'max_time': max_time,
-            'total_time': total_time / repeat,
+            'total_time': total_time,
+            'repeat': repeat,
             'variance_time': variance_time,
             'feedback': feedback
         }
     
+    def _run_race_detector(self, binary_path: str, case, test_num: int, display_result: bool = False) -> bool:
+        """
+        Run a single test case with ThreadSanitizer enabled binary.
+        No time/memory limits. Returns True if a data race is detected.
+        Make sure to run 'ulimit -s 32768' in the environment to ensure the stack size is within the range of TSan expected.
+        Here we used resource library to limit the stack size globally, which works as well.
+        """
+        input_file = os.path.join(self.temp_dir, f'race_input_{test_num}.txt')
+        output_file = os.path.join(self.temp_dir, f'race_output_{test_num}.txt')
+
+        with open(input_file, 'wb') as f:
+            f.write(case.input_data())
+
+        try:
+            env = os.environ.copy()
+            # Make TSan print all detected races and exit with code 66 on error
+            env["TSAN_OPTIONS"] = "halt_on_error=1:exitcode=66:verbosity=1"
+
+            with open(input_file, 'rb') as stdin_f, open(output_file, 'wb') as stdout_f:
+                proc = subprocess.Popen(
+                    [binary_path],
+                    stdin=stdin_f,
+                    stdout=stdout_f,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                _, stderr_bytes = proc.communicate()
+
+            stderr_output = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
+            race_detected = race_detected = proc.returncode != 0 or "WARNING: ThreadSanitizer: data race" in stderr_output
+
+            if race_detected:
+                print(f"[TSan] Data race detected on test {test_num}!")
+                print(f"[TSan] Exit code: {proc.returncode}")
+                print(f"[TSan] Report:\n{stderr_output[:3000]}")
+
+            return race_detected
+
+        except Exception as e:
+            print(f"[TSan] Error running race detector on test {test_num}: {e}")
+            return False
+
+        finally:
+            for f in [input_file, output_file]:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+
     def _run_test_case(self, binary_path: str, case, test_num: int) -> Dict[str, Any]:
         """Run a single test case using file-based I/O with precise CPU time measurement"""
         # Create temp files for input/output
@@ -493,20 +608,8 @@ class Judge:
             'feedback': feedback
         }
 
-
-if __name__ == "__main__":
-    problem_id = "coci08c6p5"
-    solution_path = './solution.cpp'
-    # Read solution from file
-    with open(os.path.join(ROOT_DIR, solution_path), 'r') as f:
-        source_code = f.read()
-    
-    # Create judge and evaluate
-    judge = Judge(problem_id, time_limit=2, memory_limit=262144, language=LANGUAGE)
-    results = judge.evaluate(source_code, repeat = 5, display_result=True)
-    
+def print_judge_results(problem_id, results):
     # Print results
-    print(f"Problem: {problem_id}")
     print(f"Status: {'PASSED' if results['passed'] else 'FAILED'}")
     print(f"Tests: {results['passed_tests']}/{results['total_tests']}")
     print(f"Avg Time: {results['avg_time'] * 1000:.2f}ms")
@@ -514,3 +617,25 @@ if __name__ == "__main__":
     print(f"Variance Time: {results['variance_time'] * 1000:.2f}ms")
     print(f"Total Time: {results['total_time'] * 1000:.2f}ms")
     print()
+
+if __name__ == "__main__":
+    problem_id = "coci06c1p5"
+    # problem_id = "ccc15s1"
+    # problem_id = "ccc24s4"
+    # solution_path = f'./solutions/sequential/{problem_id}.cpp'
+    # solution_path = f'./solutions/gemini-2.5-pro-cpp/{problem_id}.cpp'
+    # solution_path = f'./solutions/gemini-2.5-pro-parlay-cpp/{problem_id}.cpp'
+    # solution_path = f'./gemini_solutions/{problem_id}.cpp'
+    # solution_path = f'./solutions/qwen3-rust/{problem_id}.rs'
+    solution_path = f'./eca_variant_study/solution/Qwen3-30B-A3B/eca_sft/{problem_id}.cpp'
+    # solution_path = './solution.cpp'
+    # Read solution from file
+    with open(os.path.join(ROOT_DIR, solution_path), 'r') as f:
+        source_code = f.read()
+    
+    # Create judge and evaluate
+    judge = Judge(problem_id, time_limit=2, memory_limit=262144, language=LANGUAGE)
+    results = judge.evaluate(source_code, repeat = 1, display_result=True, detect_race_condition=True)
+    
+    print(problem_id, results)
+
